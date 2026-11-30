@@ -11,4 +11,5 @@ IMDB_Films.db-journal
 GUI_sqlite_scrape copy.py
 rclone-error.log
 rclone-*-error.log
+rclone-local-backup.log
 
