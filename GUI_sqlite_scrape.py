@@ -284,6 +284,26 @@ class IMDBdataBase:
         self.tv_shows_dir = os.path.join(self.lib_folder, 'TV Shows')
         self.videos_dir = os.path.join(self.lib_folder, 'Videos')
 
+        # Backup Lib folder
+        try:
+            self.backup_lib_folder = self.cf['path'].get('backup_lib_folder', None)
+        except Exception:
+            self.backup_lib_folder = None
+
+        if not self.backup_lib_folder:
+            if os.path.exists('/media/daveg/Lib_Dupe'):
+                self.backup_lib_folder = '/media/daveg/Lib_Dupe'
+            else:
+                self.backup_lib_folder = self.lib_folder
+
+            try:
+                if hasattr(self.cf, 'put_item'):
+                    self.cf.put_item('path', 'backup_lib_folder', self.backup_lib_folder)
+                elif isinstance(self.cf, dict) and 'path' in self.cf:
+                    self.cf['path']['backup_lib_folder'] = self.backup_lib_folder
+            except Exception:
+                pass
+
         try:
             self.rclone_remote = self.cf['rclone'].get('remote', 'gdrive:Movies')
         except Exception:
@@ -401,6 +421,13 @@ class IMDBdataBase:
         self.destination_lib_butt.pack(side="left", fill='x')
         self.lib_loc_butt = self.destination_lib_butt
 
+        self.backup_lib_working_label = tk.Label(self.lib_loc_frame, text="Backup Lib location =", bg=bg_color)
+        self.destination_backup_lib_butt = myButton(self.lib_loc_frame, text=self.backup_lib_folder,
+                                                    command=self.enter_backup_lib_folder, fg="blue", bg=bg_color)
+        self.backup_lib_working_label.pack(side="left", fill='x', padx=(15, 0))
+        self.destination_backup_lib_butt.pack(side="left", fill='x')
+        self.backup_lib_loc_butt = self.destination_backup_lib_butt
+
         self.backup_btn_frame = tk.Frame(self.bot_frame_left, bg=bg_color)
         self.backup_btn_frame.pack(side='top', fill='both', pady=(20, 0))
         self.backup_btn = tk.Button(self.backup_btn_frame, text="G-Drive Backup Movies",
@@ -413,6 +440,11 @@ class IMDBdataBase:
                                           width=22, command=self.google_drive_backup_music)
         self.backup_music_btn.pack(side='left', padx=(5, 0))
         self.copy_music_btn = self.backup_music_btn
+
+        self.backup_local_all_btn = tk.Button(self.backup_btn_frame, text="Local-Drive Backup All",
+                                              font=('LilyUPC', 9, 'bold'), bg=light_purple,
+                                              width=22, command=self.local_drive_backup_all)
+        self.backup_local_all_btn.pack(side='left', padx=(5, 0))
 
         self.copy_media_btn_frame = tk.Frame(self.bot_frame_left, bg=bg_color)
         self.copy_media_btn_frame.pack(side='top', fill='both')
@@ -1250,6 +1282,21 @@ class IMDBdataBase:
             self.tv_shows_dir = os.path.join(self.lib_folder, 'TV Shows')
             self.videos_dir = os.path.join(self.lib_folder, 'Videos')
 
+    def enter_backup_lib_folder(self):
+        """Change to a different backup library root folder"""
+        initial = getattr(self, 'backup_lib_folder', None)
+        if not initial or not os.path.isdir(initial):
+            initial = getattr(self, 'lib_folder', os.path.expanduser("~"))
+        folder = filedialog.askdirectory(title='Choose a Backup Library root folder', initialdir=initial)
+        if folder:
+            self.backup_lib_folder = folder
+            if hasattr(self.cf, 'put_item'):
+                self.cf.put_item('path', 'backup_lib_folder', self.backup_lib_folder)
+            elif isinstance(self.cf, dict) and 'path' in self.cf:
+                self.cf['path']['backup_lib_folder'] = self.backup_lib_folder
+            if hasattr(self, 'destination_backup_lib_butt') and hasattr(self.destination_backup_lib_butt, 'config'):
+                self.destination_backup_lib_butt.config(text=self.backup_lib_folder)
+
     @staticmethod
     def fetch_image_from_url(url, timeout=5):
         """Fetch image bytes from URL with User-Agent header, returning PIL Image or None on error."""
@@ -2069,6 +2116,7 @@ class IMDBdataBase:
 
         common_flags = [
             "--update",
+            "--create-empty-src-dirs",
             "--tpslimit", str(getattr(self, 'rclone_tpslimit', '8')),
             "--transfers", str(getattr(self, 'rclone_transfers', '2')),
             "--checkers", str(getattr(self, 'rclone_checkers', '4')),
@@ -2448,6 +2496,325 @@ class IMDBdataBase:
             win_title="Google Drive Videos Backup Monitor (tail -f rclone-videos-error.log)",
         )
 
+    def _run_rclone_one_way_multi_copy(self, passes, log_file, title_name, win_title, src_root, dst_root):
+        """Run strictly one-way multi-pass rclone copy in background and open a monitor window (tail -f log_file).
+
+        Each pass executes an 'rclone copy <source> <dest>' operation strictly in one direction.
+        No files are ever deleted at either destination or source.
+        """
+        # Ensure directory for log file exists
+        log_dir = os.path.dirname(os.path.abspath(log_file))
+        if log_dir and not os.path.exists(log_dir):
+            os.makedirs(log_dir, exist_ok=True)
+
+        # Clear or initialize log file
+        try:
+            with open(log_file, 'w', encoding='utf-8') as f:
+                f.write(f"=== {title_name} (Strictly One-Way Local Backup) Started: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} ===\n")
+                f.write(f"Source Folder:      {src_root}\n")
+                f.write(f"Destination Folder: {dst_root}\n")
+                f.write(f"Total Passes:       {len(passes)}\n")
+                f.write("Mode: Strictly one-way copy (--update, never deletes files; user restores by hand)\n\n")
+        except Exception as e:
+            print(f"Warning: could not initialize log file: {e}")
+
+        # Open monitor window for tail -f log_file
+        win = tk.Toplevel(self.root)
+        win.title(win_title)
+        win.geometry("1100x600")
+        win.config(bg=bg_color, padx=10, pady=10)
+
+        header_frame = tk.Frame(win, bg=bg_color)
+        header_frame.pack(side='top', fill='x', pady=(0, 5))
+        status_lbl = tk.Label(
+            header_frame,
+            text=f"Initializing One-Way Backup: {src_root} -> {dst_root}...",
+            font=('David', 12, 'bold'),
+            bg=bg_color,
+            fg=blue_back_color
+        )
+        status_lbl.pack(side='left')
+
+        txt_frame = tk.Frame(win)
+        txt_frame.pack(side='top', fill='both', expand=True)
+
+        txt = scrolledtext.ScrolledText(
+            txt_frame,
+            wrap='none',
+            font=('Courier', 9),
+            bg='#1e1e1e',
+            fg='#d4d4d4',
+            insertbackground='white'
+        )
+        txt.pack(side='left', fill='both', expand=True)
+
+        txt.tag_config('red', foreground='#ff6b6b')
+        txt.tag_config('green', foreground='#1dd1a1')
+        txt.tag_config('yellow', foreground='#feca57')
+        txt.tag_config('cyan', foreground='#48dbfb')
+        txt.tag_config('gray', foreground='#8395a7')
+
+        h_scroll = tk.Scrollbar(win, orient='horizontal', command=txt.xview)
+        txt.configure(xscrollcommand=h_scroll.set)
+        h_scroll.pack(side='top', fill='x')
+
+        btn_frame = tk.Frame(win, bg=bg_color)
+        btn_frame.pack(side='bottom', fill='x', pady=(10, 0))
+
+        stop_btn = tk.Button(
+            btn_frame,
+            text="Stop Backup",
+            font=('LilyUPC', 11, 'bold'),
+            bg='#e74c3c',
+            fg='white',
+            width=15
+        )
+        stop_btn.pack(side='left', padx=5)
+
+        close_btn = tk.Button(
+            btn_frame,
+            text="Close",
+            font=('LilyUPC', 11, 'bold'),
+            bg=light_purple,
+            width=15,
+            command=win.destroy
+        )
+        close_btn.pack(side='right', padx=5)
+
+        stop_tail_event = threading.Event()
+        runner_state = {
+            'proc': None,
+            'stopped': False,
+            'done': False,
+            'exit_code': 0,
+        }
+
+        def on_stop():
+            if not runner_state['done']:
+                if tk.messagebox.askyesno("Confirm Stop", f"Are you sure you want to stop the {title_name} process?", parent=win):
+                    runner_state['stopped'] = True
+                    if runner_state['proc'] and runner_state['proc'].poll() is None:
+                        runner_state['proc'].terminate()
+                    stop_btn.config(state='disabled')
+                    status_lbl.config(text=f"{title_name} stopped by user.")
+
+        stop_btn.config(command=on_stop)
+
+        def on_window_close():
+            stop_tail_event.set()
+            win.destroy()
+
+        win.protocol("WM_DELETE_WINDOW", on_window_close)
+
+        def append_text(line):
+            txt.config(state='normal')
+            tag = None
+            l_upper = line.upper()
+            if "ERROR" in l_upper or "FATAL" in l_upper or "FAILED" in l_upper:
+                tag = 'red'
+            elif "NOTICE" in l_upper or "TRANSFERRED:" in l_upper or "100%" in l_upper:
+                tag = 'green'
+            elif "WARN" in l_upper or "STATS" in l_upper or "ELAPSED" in l_upper:
+                tag = 'yellow'
+            elif "INFO" in l_upper:
+                tag = 'cyan'
+            elif "DEBUG" in l_upper:
+                tag = 'gray'
+
+            if tag:
+                txt.insert(tk.END, line, (tag,))
+            else:
+                txt.insert(tk.END, line)
+            txt.see(tk.END)
+            txt.config(state='disabled')
+
+        def on_done(ret_code):
+            stop_btn.config(state='disabled')
+            if runner_state['stopped']:
+                status_lbl.config(text=f"{title_name} stopped by user.")
+            elif ret_code == 0:
+                status_lbl.config(text=f"{title_name} Complete successfully (strictly 1-way copied, no deletions).")
+            elif ret_code in (-15, 15, 1):
+                status_lbl.config(text=f"{title_name} stopped/ended with status {ret_code}.")
+            else:
+                status_lbl.config(text=f"{title_name} finished with exit code {ret_code}.")
+
+        def runner_worker():
+            last_ret = 0
+            for pass_title, cmd in passes:
+                if runner_state['stopped'] or stop_tail_event.is_set():
+                    break
+                try:
+                    with open(log_file, 'a', encoding='utf-8') as f:
+                        f.write(f"\n=== {pass_title} ===\nCommand: {' '.join(cmd)}\n\n")
+                except Exception:
+                    pass
+
+                try:
+                    proc = subprocess.Popen(
+                        cmd,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        stdin=subprocess.DEVNULL,
+                        close_fds=True
+                    )
+                    runner_state['proc'] = proc
+                    status_lbl.after(0, lambda pt=pass_title, pid=proc.pid: status_lbl.config(
+                        text=f"Syncing: {pt} (PID: {pid})..."
+                    ))
+                    proc.wait()
+                    last_ret = proc.returncode
+                    if last_ret != 0:
+                        break
+                except Exception as ex:
+                    try:
+                        with open(log_file, 'a', encoding='utf-8') as f:
+                            f.write(f"\n[Error executing {pass_title}]: {ex}\n")
+                    except Exception:
+                        pass
+                    last_ret = -1
+                    break
+
+            runner_state['done'] = True
+            txt.after(0, lambda: on_done(last_ret))
+
+        win.runner_thread = threading.Thread(target=runner_worker, daemon=True)
+        win.runner_thread.start()
+
+        def tail_worker():
+            time_waited = 0.0
+            while not os.path.exists(log_file) and not stop_tail_event.is_set() and time_waited < 10.0:
+                sleep(0.2)
+                time_waited += 0.2
+
+            try:
+                with open(log_file, 'r', encoding='utf-8', errors='replace') as f:
+                    while not stop_tail_event.is_set():
+                        line = f.readline()
+                        if line:
+                            txt.after(0, append_text, line)
+                        else:
+                            if runner_state['done']:
+                                for rem_line in f:
+                                    txt.after(0, append_text, rem_line)
+                                break
+                            sleep(0.3)
+            except Exception as ex:
+                txt.after(0, append_text, f"\n[Log Monitor Error]: {ex}\n")
+
+        threading.Thread(target=tail_worker, daemon=True).start()
+        return win
+
+    def local_drive_backup_all(self):
+        """Run strictly one-way rclone copy from local library to local backup drive for all libraries at once."""
+        lib_dir = getattr(self, 'lib_folder', '/media/daveg/Lib')
+        backup_lib_dir = getattr(self, 'backup_lib_folder', None)
+
+        if not backup_lib_dir:
+            if os.path.exists('/media/daveg/Lib_Dupe'):
+                backup_lib_dir = '/media/daveg/Lib_Dupe'
+                self.backup_lib_folder = backup_lib_dir
+            else:
+                err_msg = "Backup Library location is not set.\n\nPlease click 'Backup Lib location =' and select a backup drive or folder."
+                try:
+                    tk.messagebox.showerror("Backup Error", err_msg, parent=getattr(self, "root", None))
+                except Exception:
+                    print(err_msg)
+                return None
+
+        # Verify source directory exists or attempt auto-mount
+        if not os.path.isdir(lib_dir):
+            if "/media/daveg/Lib" in lib_dir or os.path.exists("/dev/disk/by-label/Lib"):
+                try:
+                    subprocess.run(["udisksctl", "mount", "-b", "/dev/disk/by-label/Lib"],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+                except Exception:
+                    pass
+            if not os.path.isdir(lib_dir):
+                err_msg = f"Source library directory does not exist or is not mounted:\n{lib_dir}\n\nPlease mount the source storage drive and try again."
+                try:
+                    tk.messagebox.showerror("Backup Error", err_msg, parent=getattr(self, "root", None))
+                except Exception:
+                    print(err_msg)
+                return None
+
+        # Verify destination directory exists or attempt auto-mount
+        if not os.path.isdir(backup_lib_dir):
+            if "/media/daveg/Lib_Dupe" in backup_lib_dir or os.path.exists("/dev/disk/by-label/Lib_Dupe"):
+                try:
+                    subprocess.run(["udisksctl", "mount", "-b", "/dev/disk/by-label/Lib_Dupe"],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+                except Exception:
+                    pass
+            if not os.path.isdir(backup_lib_dir):
+                err_msg = f"Backup library directory does not exist or is not mounted:\n{backup_lib_dir}\n\nPlease mount the backup drive and try again."
+                try:
+                    tk.messagebox.showerror("Backup Error", err_msg, parent=getattr(self, "root", None))
+                except Exception:
+                    print(err_msg)
+                return None
+
+        # Prevent source and destination from being the same directory
+        if os.path.abspath(lib_dir) == os.path.abspath(backup_lib_dir):
+            err_msg = f"Source Library and Backup Library cannot be the same directory:\n{lib_dir}\n\nPlease select a different backup drive or folder."
+            try:
+                tk.messagebox.showerror("Backup Error", err_msg, parent=getattr(self, "root", None))
+            except Exception:
+                print(err_msg)
+            return None
+
+        # Standard media libraries
+        target_subdirs = ['Movies', 'Music', 'TV Shows', 'Videos']
+        if os.path.isdir(os.path.join(lib_dir, 'Audiobooks')):
+            target_subdirs.append('Audiobooks')
+
+        found_libs = [sub for sub in target_subdirs if os.path.isdir(os.path.join(lib_dir, sub))]
+        if not found_libs:
+            found_libs = ['']
+
+        log_file = getattr(
+            self,
+            'rclone_local_log_file',
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), 'rclone-local-backup.log')
+        )
+
+        common_flags = [
+            "--update",
+            "--create-empty-src-dirs",
+            "--transfers", str(getattr(self, 'rclone_local_transfers', getattr(self, 'rclone_transfers', '4'))),
+            "--checkers", str(getattr(self, 'rclone_local_checkers', getattr(self, 'rclone_checkers', '8'))),
+            "--stats", str(getattr(self, 'rclone_stats', '5s')),
+            "-vv",
+            "--log-file", log_file,
+        ]
+
+        passes = []
+        total = len(found_libs)
+        for i, sub in enumerate(found_libs):
+            if sub:
+                src_path = os.path.join(lib_dir, sub)
+                dst_path = os.path.join(backup_lib_dir, sub)
+                lib_name = sub
+            else:
+                src_path = lib_dir
+                dst_path = backup_lib_dir
+                lib_name = "All Content"
+            src_dest = src_path if src_path.endswith('/') else f"{src_path}/"
+            dst_dest = dst_path if dst_path.endswith('/') else f"{dst_path}/"
+            cmd = ["rclone", "copy", src_dest, dst_dest] + common_flags
+            pass_title = f"Pass {i+1}/{total}: Copy {lib_name} -> {dst_dest}"
+            passes.append((pass_title, cmd))
+
+        return IMDBdataBase._run_rclone_one_way_multi_copy(
+            self,
+            passes=passes,
+            log_file=log_file,
+            title_name="Local-Drive Backup All",
+            win_title="Local-Drive Backup All Monitor (tail -f rclone-local-backup.log)",
+            src_root=lib_dir,
+            dst_root=backup_lib_dir,
+        )
+
     def check_git_newer_version(self, verbose=False):
         """Check if a newer version of movie_Scraper or the database exists in git repository."""
         app_dir = os.path.dirname(os.path.abspath(__file__))
@@ -2648,13 +3015,13 @@ if __name__ == "__main__":
 
     # Configuration for entire folder selection read with filepaths
     if sys.platform == 'linux':
-        default_dict = {'path': {"db_folder": '/home/daveg/Documents/GitHub/myComputer', "db_name": 'myMovies.db', "lib_folder": '/media/daveg/Lib', "movies_dir": '/media/daveg/Lib/Movies'},
+        default_dict = {'path': {"db_folder": '/home/daveg/Documents/GitHub/myComputer', "db_name": 'myMovies.db', "lib_folder": '/media/daveg/Lib', "backup_lib_folder": '/media/daveg/Lib_Dupe', "movies_dir": '/media/daveg/Lib/Movies'},
                         'rclone': {"remote": 'gdrive:Movies', "remote_music": 'gdrive:Music', "remote_tv_shows": 'gdrive:TV Shows', "remote_videos": 'gdrive:Videos'}}
     elif sys.platform == 'darwin':
-        default_dict = {'path': {"db_folder": '/Users/daveg/Library/CloudStorage/GoogleDrive-davegutz2006@gmail.com/My Drive/Movies Stuff', "db_name": 'myMovies.db', "lib_folder": '/Users/daveg/Library/CloudStorage/GoogleDrive-davegutz2006@gmail.com/My Drive', "movies_dir": '/media/daveg/Lib/Movies'},
+        default_dict = {'path': {"db_folder": '/Users/daveg/Library/CloudStorage/GoogleDrive-davegutz2006@gmail.com/My Drive/Movies Stuff', "db_name": 'myMovies.db', "lib_folder": '/Users/daveg/Library/CloudStorage/GoogleDrive-davegutz2006@gmail.com/My Drive', "backup_lib_folder": '/Volumes/Lib_Dupe', "movies_dir": '/media/daveg/Lib/Movies'},
                         'rclone': {"remote": 'gdrive:Movies', "remote_music": 'gdrive:Music', "remote_tv_shows": 'gdrive:TV Shows', "remote_videos": 'gdrive:Videos'}}
     else:
-        default_dict = {'path': {"db_folder": 'G:/My Drive/Movies Stuff', "db_name": 'myMovies.db', "lib_folder": 'G:/', "movies_dir": 'G:/Movies'},
+        default_dict = {'path': {"db_folder": 'G:/My Drive/Movies Stuff', "db_name": 'myMovies.db', "lib_folder": 'G:/', "backup_lib_folder": 'H:/', "movies_dir": 'G:/Movies'},
                         'rclone': {"remote": 'gdrive:Movies', "remote_music": 'gdrive:Music', "remote_tv_shows": 'gdrive:TV Shows', "remote_videos": 'gdrive:Videos'}}
 
     cf = Begini(__file__, default_dict)

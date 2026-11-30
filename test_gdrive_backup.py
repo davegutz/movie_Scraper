@@ -60,6 +60,7 @@ class TestGoogleDriveBackup(unittest.TestCase):
             self.assertEqual(cmd1[2], 'gdrive:Movies')
             self.assertEqual(cmd1[3], '/media/daveg/Lib/Movies/')
             self.assertIn('--update', cmd1)
+            self.assertIn('--create-empty-src-dirs', cmd1)
             self.assertIn('--tpslimit', cmd1)
             self.assertIn('8', cmd1)
             self.assertIn('--transfers', cmd1)
@@ -122,6 +123,7 @@ class TestGoogleDriveBackup(unittest.TestCase):
             self.assertEqual(cmd1[2], 'gdrive:Music')
             self.assertEqual(cmd1[3], '/media/daveg/Lib/Music/')
             self.assertIn('--update', cmd1)
+            self.assertIn('--create-empty-src-dirs', cmd1)
             self.assertIn('/tmp/test_rclone_music_error.log', cmd1)
 
             # Pass 2: Upload
@@ -172,6 +174,7 @@ class TestGoogleDriveBackup(unittest.TestCase):
             self.assertEqual(cmd1[2], 'gdrive:TV Shows')
             self.assertEqual(cmd1[3], '/media/daveg/Lib/TV Shows/')
             self.assertIn('--update', cmd1)
+            self.assertIn('--create-empty-src-dirs', cmd1)
             self.assertIn('/tmp/test_rclone_tv_shows_error.log', cmd1)
 
             # Pass 2: Upload
@@ -222,6 +225,7 @@ class TestGoogleDriveBackup(unittest.TestCase):
             self.assertEqual(cmd1[2], 'gdrive:Videos')
             self.assertEqual(cmd1[3], '/media/daveg/Lib/Videos/')
             self.assertIn('--update', cmd1)
+            self.assertIn('--create-empty-src-dirs', cmd1)
             self.assertIn('/tmp/test_rclone_videos_error.log', cmd1)
 
             # Pass 2: Upload
@@ -353,6 +357,153 @@ token = {"access_token": "def", "expiry": "2026-10-29T15:00:00Z"}
         self.assertIsNone(res)
         mock_popen.assert_not_called()
         mock_showerror.assert_called_once()
+
+
+class TestLocalDriveBackupAll(unittest.TestCase):
+    def setUp(self):
+        self.app = MagicMock()
+        self.app.root = MagicMock()
+        self.app.lib_folder = '/media/daveg/Lib'
+        self.app.backup_lib_folder = '/media/daveg/Lib_Dupe'
+        self.app.movies_dir = '/media/daveg/Lib/Movies'
+        self.app.music_dir = '/media/daveg/Lib/Music'
+        self.app.tv_shows_dir = '/media/daveg/Lib/TV Shows'
+        self.app.videos_dir = '/media/daveg/Lib/Videos'
+        self.app.rclone_local_transfers = '4'
+        self.app.rclone_local_checkers = '8'
+        self.app.rclone_stats = '5s'
+        self.app.rclone_local_log_file = '/tmp/test_rclone_local_backup.log'
+        self.app.cf = MagicMock()
+        self.app.destination_backup_lib_butt = MagicMock()
+
+    @patch('GUI_sqlite_scrape.filedialog.askdirectory', return_value='/media/daveg/New_Backup')
+    def test_enter_backup_lib_folder_updates_config_and_button(self, mock_askdir):
+        GUI_sqlite_scrape.IMDBdataBase.enter_backup_lib_folder(self.app)
+        self.assertEqual(self.app.backup_lib_folder, '/media/daveg/New_Backup')
+        self.app.cf.put_item.assert_called_once_with('path', 'backup_lib_folder', '/media/daveg/New_Backup')
+        self.app.destination_backup_lib_butt.config.assert_called_once_with(text='/media/daveg/New_Backup')
+
+    @patch("GUI_sqlite_scrape.tk.messagebox.showerror")
+    def test_backup_fails_if_source_and_backup_are_identical(self, mock_showerror):
+        self.app.backup_lib_folder = '/media/daveg/Lib'
+        with patch("os.path.isdir", return_value=True):
+            res = GUI_sqlite_scrape.IMDBdataBase.local_drive_backup_all(self.app)
+            self.assertIsNone(res)
+            mock_showerror.assert_called_once()
+            self.assertIn("cannot be the same directory", mock_showerror.call_args[0][1])
+
+    @patch("GUI_sqlite_scrape.tk.messagebox.showerror")
+    @patch("os.path.exists", return_value=False)
+    def test_backup_fails_if_backup_directory_missing(self, mock_exists, mock_showerror):
+        self.app.backup_lib_folder = '/media/daveg/Missing_Drive'
+        with patch("os.path.isdir", side_effect=lambda p: p == self.app.lib_folder):
+            res = GUI_sqlite_scrape.IMDBdataBase.local_drive_backup_all(self.app)
+            self.assertIsNone(res)
+            mock_showerror.assert_called_once()
+            self.assertIn("Backup library directory does not exist", mock_showerror.call_args[0][1])
+
+    @patch("subprocess.Popen")
+    @patch("GUI_sqlite_scrape.tk.Toplevel")
+    @patch("GUI_sqlite_scrape.scrolledtext.ScrolledText")
+    @patch("GUI_sqlite_scrape.tk.Label")
+    @patch("GUI_sqlite_scrape.tk.Button")
+    @patch("GUI_sqlite_scrape.tk.Frame")
+    @patch("GUI_sqlite_scrape.tk.Scrollbar")
+    def test_local_drive_backup_all_launches_one_way_copy_for_all_libraries(
+            self, mock_scrollbar, mock_frame, mock_btn, mock_lbl, mock_scrolled, mock_toplevel, mock_popen):
+        fake_proc = MagicMock()
+        fake_proc.pid = 7777
+        fake_proc.poll.return_value = 0
+        fake_proc.wait.return_value = 0
+        fake_proc.returncode = 0
+        mock_popen.return_value = fake_proc
+
+        mock_win = MagicMock()
+        mock_toplevel.return_value = mock_win
+
+        def fake_isdir(path):
+            norm = path.rstrip('/')
+            if norm in [self.app.lib_folder, self.app.backup_lib_folder]:
+                return True
+            for lib in ['Movies', 'Music', 'TV Shows', 'Videos']:
+                if norm == f"{self.app.lib_folder}/{lib}" or norm == f"{self.app.backup_lib_folder}/{lib}":
+                    return True
+            return False
+
+        with patch("os.path.isdir", side_effect=fake_isdir), \
+             patch("builtins.open", mock_open()):
+            win = GUI_sqlite_scrape.IMDBdataBase.local_drive_backup_all(self.app)
+            if hasattr(win, "runner_thread"):
+                win.runner_thread.join(timeout=1.0)
+
+            # 4 passes (Movies, Music, TV Shows, Videos)
+            self.assertEqual(mock_popen.call_count, 4)
+
+            # Check Movies pass
+            cmd_movies = mock_popen.call_args_list[0][0][0]
+            self.assertEqual(cmd_movies[0], "rclone")
+            self.assertEqual(cmd_movies[1], "copy")
+            self.assertEqual(cmd_movies[2], "/media/daveg/Lib/Movies/")
+            self.assertEqual(cmd_movies[3], "/media/daveg/Lib_Dupe/Movies/")
+            self.assertIn("--update", cmd_movies)
+            self.assertIn("--create-empty-src-dirs", cmd_movies)
+            self.assertIn("--transfers", cmd_movies)
+            self.assertIn("4", cmd_movies)
+            self.assertIn("--checkers", cmd_movies)
+            self.assertIn("8", cmd_movies)
+            self.assertIn("--log-file", cmd_movies)
+            self.assertIn("/tmp/test_rclone_local_backup.log", cmd_movies)
+
+            # Check Music pass
+            cmd_music = mock_popen.call_args_list[1][0][0]
+            self.assertEqual(cmd_music[2], "/media/daveg/Lib/Music/")
+            self.assertEqual(cmd_music[3], "/media/daveg/Lib_Dupe/Music/")
+
+            # Check TV Shows pass
+            cmd_tv = mock_popen.call_args_list[2][0][0]
+            self.assertEqual(cmd_tv[2], "/media/daveg/Lib/TV Shows/")
+            self.assertEqual(cmd_tv[3], "/media/daveg/Lib_Dupe/TV Shows/")
+
+            # Check Videos pass
+            cmd_videos = mock_popen.call_args_list[3][0][0]
+            self.assertEqual(cmd_videos[2], "/media/daveg/Lib/Videos/")
+            self.assertEqual(cmd_videos[3], "/media/daveg/Lib_Dupe/Videos/")
+
+            # Check monitor window
+            mock_toplevel.assert_called_once_with(self.app.root)
+            mock_win.title.assert_called_with("Local-Drive Backup All Monitor (tail -f rclone-local-backup.log)")
+
+    @patch("subprocess.Popen")
+    @patch("GUI_sqlite_scrape.tk.Toplevel")
+    @patch("GUI_sqlite_scrape.scrolledtext.ScrolledText")
+    @patch("GUI_sqlite_scrape.tk.Label")
+    @patch("GUI_sqlite_scrape.tk.Button")
+    @patch("GUI_sqlite_scrape.tk.Frame")
+    @patch("GUI_sqlite_scrape.tk.Scrollbar")
+    def test_local_drive_backup_all_includes_audiobooks_if_present(
+            self, mock_scrollbar, mock_frame, mock_btn, mock_lbl, mock_scrolled, mock_toplevel, mock_popen):
+        fake_proc = MagicMock()
+        fake_proc.pid = 7777
+        fake_proc.poll.return_value = 0
+        fake_proc.wait.return_value = 0
+        fake_proc.returncode = 0
+        mock_popen.return_value = fake_proc
+
+        mock_win = MagicMock()
+        mock_toplevel.return_value = mock_win
+
+        with patch("os.path.isdir", return_value=True), \
+             patch("builtins.open", mock_open()):
+            win = GUI_sqlite_scrape.IMDBdataBase.local_drive_backup_all(self.app)
+            if hasattr(win, "runner_thread"):
+                win.runner_thread.join(timeout=1.0)
+
+            # 5 passes (Movies, Music, TV Shows, Videos, Audiobooks)
+            self.assertEqual(mock_popen.call_count, 5)
+            cmd_audio = mock_popen.call_args_list[4][0][0]
+            self.assertEqual(cmd_audio[2], "/media/daveg/Lib/Audiobooks/")
+            self.assertEqual(cmd_audio[3], "/media/daveg/Lib_Dupe/Audiobooks/")
+
 
 if __name__ == '__main__':
     unittest.main()
