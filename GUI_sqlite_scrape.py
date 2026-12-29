@@ -371,6 +371,10 @@ class IMDBdataBase:
                                           font=('LilyUPC', 9, 'bold'), bg=light_purple,
                                           width=12, command=self.clear_search)
         self.clear_search_btn.pack(side='left', padx=10)
+        self.top_btn = tk.Button(self.select_label_frame, text="Top",
+                                 font=('LilyUPC', 9, 'bold'), bg=light_purple,
+                                 width=6, command=self.scroll_to_top)
+        self.top_btn.pack(side='left', padx=(0, 10))
 
         self.del_btn_frame = tk.Frame(self.bot_frame_left, bg=bg_color)
         self.del_btn_frame.pack(side='top', fill='both')
@@ -1459,6 +1463,14 @@ class IMDBdataBase:
                 self.poster.image = img
             except Exception:
                 pass
+
+    def scroll_to_top(self):
+        """Scroll the treeview table back to the top."""
+        if hasattr(self, 'tree') and self.tree:
+            children = self.tree.get_children()
+            if children:
+                self.tree.see(children[0])
+            self.tree.yview_moveto(0)
 
 
     def sort_title(self, order):

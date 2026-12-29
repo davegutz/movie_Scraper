@@ -336,5 +336,23 @@ class TestEditSelection(unittest.TestCase):
         self.assertEqual(self.app.picked, '<search and select something above>')
         self.app.select_display.config.assert_called_with(text='<search and select something above>')
 
+    def test_scroll_to_top_with_items(self):
+        """scroll_to_top scrolls the treeview to the first item and top offset."""
+        self.app.tree.get_children.return_value = ('item1', 'item2', 'item3')
+
+        GUI_sqlite_scrape.IMDBdataBase.scroll_to_top(self.app)
+
+        self.app.tree.see.assert_called_once_with('item1')
+        self.app.tree.yview_moveto.assert_called_once_with(0)
+
+    def test_scroll_to_top_empty_tree(self):
+        """scroll_to_top handles an empty treeview gracefully without calling see()."""
+        self.app.tree.get_children.return_value = ()
+
+        GUI_sqlite_scrape.IMDBdataBase.scroll_to_top(self.app)
+
+        self.app.tree.see.assert_not_called()
+        self.app.tree.yview_moveto.assert_called_once_with(0)
+
 if __name__ == '__main__':
     unittest.main()
