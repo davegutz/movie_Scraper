@@ -39,7 +39,9 @@ import json
 import re
 ANSI_ESCAPE_RE = re.compile(r'\x1b\[([0-9;]+)m')
 import os
+import shutil
 import sys
+import tempfile
 from configparser import ConfigParser
 from tkinter import filedialog, ttk
 import tkinter.simpledialog
@@ -599,6 +601,49 @@ class IMDBdataBase:
                                           fg=blue_front_color, bg=entry_color)
         self.search_acts_entry.pack(side='left')
         self.search_acts_entry.bind("<Return>", self.search_acts_event)
+
+        # Join two video files (3 rows beneath actor search term)
+        self.join_file1_frame = tk.Frame(self.mid_frame_right, bg=bg_color)
+        self.join_file1_frame.pack(side='top', pady=(8, 1))
+        self.join_file1_lbl = tk.Label(self.join_file1_frame, text="Video File 1:",
+                                       font=('LilyUPC', 10, 'bold'), bg=blue_back_color, fg=blue_front_color,
+                                       width=14, anchor='w')
+        self.join_file1_lbl.pack(side='left')
+        self.join_file1_entry = tk.Entry(self.join_file1_frame, width=42, font=('LilyUPC', 10, 'bold'),
+                                         fg=blue_front_color, bg=entry_color)
+        self.join_file1_entry.pack(side='left', padx=(2, 4))
+        self.join_file1_btn = tk.Button(self.join_file1_frame, text="Browse",
+                                        font=('LilyUPC', 9, 'bold'), bg=light_purple,
+                                        width=8, command=self.browse_join_file1)
+        self.join_file1_btn.pack(side='left')
+
+        self.join_file2_frame = tk.Frame(self.mid_frame_right, bg=bg_color)
+        self.join_file2_frame.pack(side='top', pady=1)
+        self.join_file2_lbl = tk.Label(self.join_file2_frame, text="Video File 2:",
+                                       font=('LilyUPC', 10, 'bold'), bg=blue_back_color, fg=blue_front_color,
+                                       width=14, anchor='w')
+        self.join_file2_lbl.pack(side='left')
+        self.join_file2_entry = tk.Entry(self.join_file2_frame, width=42, font=('LilyUPC', 10, 'bold'),
+                                         fg=blue_front_color, bg=entry_color)
+        self.join_file2_entry.pack(side='left', padx=(2, 4))
+        self.join_file2_btn = tk.Button(self.join_file2_frame, text="Browse",
+                                        font=('LilyUPC', 9, 'bold'), bg=light_purple,
+                                        width=8, command=self.browse_join_file2)
+        self.join_file2_btn.pack(side='left')
+
+        self.join_output_frame = tk.Frame(self.mid_frame_right, bg=bg_color)
+        self.join_output_frame.pack(side='top', pady=(1, 2))
+        self.join_output_lbl = tk.Label(self.join_output_frame, text="Final file name:",
+                                        font=('LilyUPC', 10, 'bold'), bg=blue_back_color, fg=blue_front_color,
+                                        width=14, anchor='w')
+        self.join_output_lbl.pack(side='left')
+        self.join_output_entry = tk.Entry(self.join_output_frame, width=42, font=('LilyUPC', 10, 'bold'),
+                                          fg=blue_front_color, bg=entry_color)
+        self.join_output_entry.pack(side='left', padx=(2, 4))
+        self.join_btn = tk.Button(self.join_output_frame, text="Join",
+                                  font=('LilyUPC', 9, 'bold'), bg=light_purple,
+                                  width=8, command=self.join_videos)
+        self.join_btn.pack(side='left')
 
         # Controls
         self.film_lbl = tk.Label(self.bot_frame_right, text="Enter film:", font=('David', 15, 'bold'), bg=blue_back_color,
@@ -1471,6 +1516,489 @@ class IMDBdataBase:
             if children:
                 self.tree.see(children[0])
             self.tree.yview_moveto(0)
+
+    VIDEO_FILETYPES = [
+        ("Video files", "*.mp4 *.m4v *.mkv *.avi *.mov *.mpg *.mpeg *.ts *.m2ts *.wmv *.webm"),
+        ("All files", "*.*"),
+    ]
+
+    def _get_join_initial_dir(self, prefer_entry=None, fallback_entry=None):
+        """Determine the best starting directory for video file selection dialogs."""
+        for ent in (prefer_entry, fallback_entry):
+            if ent is not None:
+                val = ent.get().strip()
+                if val:
+                    parent = val if os.path.isdir(val) else os.path.dirname(val)
+                    if parent and os.path.isdir(parent):
+                        return parent
+        movies_dir = self.get_movies_dir()
+        if movies_dir and os.path.isdir(movies_dir):
+            return movies_dir
+        return os.path.expanduser("~")
+
+    @staticmethod
+    def suggest_joined_filename(file1_path):
+        """If file1 ends with a part-1 suffix (e.g. -cd1, Part 1, Disc 1), suggest a combined filename."""
+        base = os.path.basename(file1_path)
+        stem, ext = os.path.splitext(base)
+        cleaned = re.sub(r'[\s._-]*(?:cd|disc|disk|part|pt)\.?\s*1$', '', stem, flags=re.IGNORECASE).strip()
+        if cleaned and cleaned != stem:
+            return f"{cleaned}{ext}"
+        return ""
+
+    @staticmethod
+    def resolve_join_output_path(file1_path, final_name):
+        """Resolve the final output path from a filename or path, defaulting to file1's directory and extension."""
+        name = (final_name or "").strip()
+        if not name:
+            return ""
+        if os.path.isabs(name):
+            out_path = name
+        else:
+            base_dir = os.path.dirname(os.path.abspath(file1_path))
+            out_path = os.path.join(base_dir, name)
+        _stem, ext = os.path.splitext(out_path)
+        if not ext:
+            f1_ext = os.path.splitext(file1_path)[1] or ".mp4"
+            out_path = f"{out_path}{f1_ext}"
+        return os.path.normpath(out_path)
+
+    @staticmethod
+    def escape_ffmpeg_concat_path(filepath):
+        """Escape a file path for use inside an ffmpeg concat demuxer list file."""
+        return os.path.abspath(filepath).replace("'", "'\\''")
+
+    @staticmethod
+    def probe_video_streams(filepath):
+        """Return primary video and audio stream metadata using ffprobe, or None on failure."""
+        if not shutil.which("ffprobe"):
+            return None
+        try:
+            cmd = [
+                "ffprobe", "-v", "error", "-show_streams", "-print_format", "json", filepath
+            ]
+            out = subprocess.check_output(cmd, stderr=subprocess.STDOUT)
+            data = json.loads(out.decode("utf-8", errors="replace"))
+            streams = data.get("streams", [])
+            v_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
+            a_stream = next((s for s in streams if s.get("codec_type") == "audio"), None)
+            return {
+                "video": {
+                    "codec_name": v_stream.get("codec_name"),
+                    "width": v_stream.get("width"),
+                    "height": v_stream.get("height"),
+                    "pix_fmt": v_stream.get("pix_fmt"),
+                } if v_stream else None,
+                "audio": {
+                    "codec_name": a_stream.get("codec_name"),
+                    "channels": a_stream.get("channels"),
+                    "sample_rate": a_stream.get("sample_rate"),
+                } if a_stream else None,
+            }
+        except Exception:
+            return None
+
+    @staticmethod
+    def streams_match_for_copy(info1, info2):
+        """Return True if both probed files have compatible streams for lossless concat, False if mismatched, None if unknown."""
+        if not info1 or not info2:
+            return None
+        v1, v2 = info1.get("video"), info2.get("video")
+        if not v1 or not v2:
+            return False
+        if (v1.get("codec_name") != v2.get("codec_name")
+                or v1.get("width") != v2.get("width")
+                or v1.get("height") != v2.get("height")
+                or v1.get("pix_fmt") != v2.get("pix_fmt")):
+            return False
+        a1, a2 = info1.get("audio"), info2.get("audio")
+        if (a1 is None) != (a2 is None):
+            return False
+        if a1 and a2:
+            if (a1.get("codec_name") != a2.get("codec_name")
+                    or a1.get("channels") != a2.get("channels")
+                    or a1.get("sample_rate") != a2.get("sample_rate")):
+                return False
+        return True
+
+    @staticmethod
+    def build_join_copy_cmd(concat_list_path, temp_output_path):
+        """Build lossless ffmpeg concat demuxer command."""
+        cmd = [
+            "ffmpeg", "-y", "-v", "warning", "-stats",
+            "-f", "concat", "-safe", "0", "-i", concat_list_path,
+            "-map", "0:v", "-map", "0:a?",
+            "-c", "copy",
+        ]
+        if os.path.splitext(temp_output_path)[1].lower() in (".mp4", ".m4v", ".mov"):
+            cmd.extend(["-movflags", "+faststart"])
+        cmd.append(temp_output_path)
+        return cmd
+
+    @staticmethod
+    def build_join_reencode_cmd(file1_path, file2_path, temp_output_path, info1=None, info2=None):
+        """Build ffmpeg re-encode concat filter command when stream parameters differ."""
+        has_a1 = bool(info1 and info1.get("audio"))
+        has_a2 = bool(info2 and info2.get("audio"))
+        has_audio = has_a1 and has_a2
+        if info1 is None or info2 is None:
+            has_audio = True
+
+        v1 = info1.get("video") if info1 else None
+        if v1 and v1.get("width") and v1.get("height"):
+            w, h = int(v1["width"]), int(v1["height"])
+            v_norm = f"scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1"
+            v_filter = f"[0:v:0]{v_norm}[v0];[1:v:0]{v_norm}[v1];"
+        else:
+            v_filter = "[0:v:0]setsar=1[v0];[1:v:0]setsar=1[v1];"
+
+        if has_audio:
+            filter_complex = (
+                f"{v_filter}"
+                "[0:a:0]aformat=sample_rates=48000:channel_layouts=stereo[a0];"
+                "[1:a:0]aformat=sample_rates=48000:channel_layouts=stereo[a1];"
+                "[v0][a0][v1][a1]concat=n=2:v=1:a=1[v][a]"
+            )
+        else:
+            filter_complex = f"{v_filter}[v0][v1]concat=n=2:v=1:a=0[v]"
+
+        cmd = [
+            "ffmpeg", "-y", "-v", "warning", "-stats",
+            "-i", file1_path,
+            "-i", file2_path,
+            "-filter_complex", filter_complex,
+            "-map", "[v]",
+        ]
+        if has_audio:
+            cmd.extend(["-map", "[a]"])
+        cmd.extend([
+            "-c:v", "libx264", "-crf", "20", "-preset", "medium",
+            "-threads", "0", "-pix_fmt", "yuv420p",
+        ])
+        if has_audio:
+            cmd.extend(["-c:a", "aac", "-b:a", "160k"])
+        if os.path.splitext(temp_output_path)[1].lower() in (".mp4", ".m4v", ".mov"):
+            cmd.extend(["-movflags", "+faststart"])
+        cmd.append(temp_output_path)
+        return cmd
+
+    def browse_join_file1(self):
+        """Open a file selector for the first video file to join."""
+        init_dir = self._get_join_initial_dir(self.join_file1_entry, self.join_file2_entry)
+        filepath = filedialog.askopenfilename(
+            title="Select Video File 1",
+            initialdir=init_dir,
+            filetypes=self.VIDEO_FILETYPES,
+            parent=self.root,
+        )
+        if filepath:
+            self.join_file1_entry.delete(0, tk.END)
+            self.join_file1_entry.insert(0, filepath)
+            self.join_file1_entry.xview_moveto(1)
+            if hasattr(self, 'join_output_entry') and self.join_output_entry and not self.join_output_entry.get().strip():
+                suggested = self.suggest_joined_filename(filepath)
+                if suggested:
+                    self.join_output_entry.insert(0, suggested)
+
+    def browse_join_file2(self):
+        """Open a file selector for the second video file to join."""
+        init_dir = self._get_join_initial_dir(self.join_file2_entry, self.join_file1_entry)
+        filepath = filedialog.askopenfilename(
+            title="Select Video File 2",
+            initialdir=init_dir,
+            filetypes=self.VIDEO_FILETYPES,
+            parent=self.root,
+        )
+        if filepath:
+            self.join_file2_entry.delete(0, tk.END)
+            self.join_file2_entry.insert(0, filepath)
+            self.join_file2_entry.xview_moveto(1)
+
+    def join_videos(self):
+        """Concatenate Video File 1 and Video File 2 into Final file name using ffmpeg."""
+        file1 = self.join_file1_entry.get().strip()
+        file2 = self.join_file2_entry.get().strip()
+        final_name = self.join_output_entry.get().strip()
+
+        if not file1 or not os.path.isfile(file1):
+            tk.messagebox.showerror(
+                title="Join Videos",
+                message="Please select a valid existing file for Video File 1.",
+                parent=self.root,
+            )
+            return
+        if not file2 or not os.path.isfile(file2):
+            tk.messagebox.showerror(
+                title="Join Videos",
+                message="Please select a valid existing file for Video File 2.",
+                parent=self.root,
+            )
+            return
+        if not final_name:
+            tk.messagebox.showerror(
+                title="Join Videos",
+                message="Please enter a Final file name.",
+                parent=self.root,
+            )
+            return
+        if not shutil.which("ffmpeg"):
+            tk.messagebox.showerror(
+                title="Join Videos",
+                message="ffmpeg was not found on PATH. Please install ffmpeg to join video files.",
+                parent=self.root,
+            )
+            return
+
+        output_path = self.resolve_join_output_path(file1, final_name)
+        abs_f1 = os.path.abspath(file1)
+        abs_f2 = os.path.abspath(file2)
+        abs_out = os.path.abspath(output_path)
+
+        if abs_out in (abs_f1, abs_f2):
+            tk.messagebox.showerror(
+                title="Join Videos",
+                message="Final file name must be different from the input video files.",
+                parent=self.root,
+            )
+            return
+
+        out_dir = os.path.dirname(abs_out)
+        if not os.path.isdir(out_dir):
+            tk.messagebox.showerror(
+                title="Join Videos",
+                message=f"Destination directory does not exist:\n{out_dir}",
+                parent=self.root,
+            )
+            return
+
+        if os.path.exists(abs_out):
+            overwrite = tk.messagebox.askyesno(
+                title="Overwrite File?",
+                message=f"Output file already exists:\n{abs_out}\n\nDo you want to overwrite it?",
+                parent=self.root,
+            )
+            if not overwrite:
+                return
+
+        if hasattr(self, 'join_btn') and self.join_btn:
+            try:
+                self.join_btn.config(state=tk.DISABLED)
+            except Exception:
+                pass
+
+        win = tk.Toplevel(self.root)
+        win.title("Join Videos")
+        win.geometry("900x450")
+        win.config(bg=bg_color, padx=10, pady=10)
+
+        header_frame = tk.Frame(win, bg=bg_color)
+        header_frame.pack(side='top', fill='x', pady=(0, 5))
+        status_lbl = tk.Label(
+            header_frame,
+            text=f"Joining videos into {os.path.basename(abs_out)}...",
+            font=('David', 12, 'bold'),
+            bg=bg_color,
+            fg=blue_back_color,
+        )
+        status_lbl.pack(side='left')
+
+        txt_frame = tk.Frame(win)
+        txt_frame.pack(side='top', fill='both', expand=True)
+        txt = scrolledtext.ScrolledText(
+            txt_frame,
+            wrap='word',
+            font=('Courier', 9),
+            bg='#1e1e1e',
+            fg='#d4d4d4',
+            insertbackground='white',
+        )
+        txt.pack(side='left', fill='both', expand=True)
+        txt.tag_config('red', foreground='#ff6b6b')
+        txt.tag_config('green', foreground='#1dd1a1')
+        txt.tag_config('yellow', foreground='#feca57')
+        txt.tag_config('cyan', foreground='#48dbfb')
+
+        btn_frame = tk.Frame(win, bg=bg_color)
+        btn_frame.pack(side='bottom', fill='x', pady=(10, 0))
+
+        runner_state = {'proc': None, 'stopped': False}
+
+        def log_line(msg, tag=None):
+            def _append():
+                try:
+                    if not win.winfo_exists():
+                        return
+                    if tag:
+                        txt.insert(tk.END, msg + "\n", tag)
+                    else:
+                        txt.insert(tk.END, msg + "\n")
+                    txt.see(tk.END)
+                except Exception:
+                    pass
+            try:
+                win.after(0, _append)
+            except Exception:
+                pass
+
+        def set_status(text, color):
+            def _update():
+                try:
+                    if win.winfo_exists():
+                        status_lbl.config(text=text, fg=color)
+                except Exception:
+                    pass
+            try:
+                win.after(0, _update)
+            except Exception:
+                pass
+
+        def on_stop():
+            runner_state['stopped'] = True
+            proc = runner_state.get('proc')
+            if proc and proc.poll() is None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+            log_line("[!] Stop requested by user...", 'yellow')
+
+        stop_btn = tk.Button(
+            btn_frame,
+            text="Stop",
+            font=('LilyUPC', 10, 'bold'),
+            bg='#e74c3c',
+            fg='white',
+            width=12,
+            command=on_stop,
+        )
+        stop_btn.pack(side='left', padx=5)
+
+        close_btn = tk.Button(
+            btn_frame,
+            text="Close",
+            font=('LilyUPC', 10, 'bold'),
+            bg=light_purple,
+            width=12,
+            command=win.destroy,
+        )
+        close_btn.pack(side='right', padx=5)
+
+        def run_ffmpeg_cmd(cmd):
+            with subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+                errors='replace',
+            ) as proc:
+                runner_state['proc'] = proc
+                buf = []
+                while True:
+                    ch = proc.stdout.read(1)
+                    if ch == '' and proc.poll() is not None:
+                        break
+                    if ch in ('\r', '\n'):
+                        line = ''.join(buf).strip()
+                        buf = []
+                        if line:
+                            log_line(line)
+                    else:
+                        buf.append(ch)
+                if buf:
+                    line = ''.join(buf).strip()
+                    if line:
+                        log_line(line)
+                ret = proc.wait()
+            runner_state['proc'] = None
+            return ret
+
+        def worker():
+            out_stem, out_ext = os.path.splitext(os.path.basename(abs_out))
+            temp_output_path = os.path.join(out_dir, f".{out_stem}.join_tmp{out_ext}")
+            concat_list_path = None
+            success = False
+            try:
+                log_line(f"File 1: {abs_f1}", 'cyan')
+                log_line(f"File 2: {abs_f2}", 'cyan')
+                log_line(f"Output: {abs_out}", 'cyan')
+                log_line("")
+
+                info1 = self.probe_video_streams(abs_f1)
+                info2 = self.probe_video_streams(abs_f2)
+                compatible = self.streams_match_for_copy(info1, info2)
+
+                ret = -1
+                if compatible is not False:
+                    with tempfile.NamedTemporaryFile(
+                        mode='w', suffix='.txt', prefix='join_concat_', delete=False, encoding='utf-8'
+                    ) as tf:
+                        tf.write(f"file '{self.escape_ffmpeg_concat_path(abs_f1)}'\n")
+                        tf.write(f"file '{self.escape_ffmpeg_concat_path(abs_f2)}'\n")
+                        concat_list_path = tf.name
+
+                    log_line("Attempting fast lossless concatenation (stream copy)...", 'cyan')
+                    copy_cmd = self.build_join_copy_cmd(concat_list_path, temp_output_path)
+                    ret = run_ffmpeg_cmd(copy_cmd)
+                    if ret != 0 and not runner_state['stopped']:
+                        log_line("\n[!] Lossless stream copy failed; falling back to re-encode concat...", 'yellow')
+                        if os.path.exists(temp_output_path):
+                            try:
+                                os.remove(temp_output_path)
+                            except Exception:
+                                pass
+                else:
+                    log_line("Input stream parameters differ; joining with re-encode (H.264/AAC)...", 'yellow')
+
+                if ret != 0 and not runner_state['stopped']:
+                    reencode_cmd = self.build_join_reencode_cmd(abs_f1, abs_f2, temp_output_path, info1, info2)
+                    ret = run_ffmpeg_cmd(reencode_cmd)
+
+                if runner_state['stopped']:
+                    set_status("Join cancelled.", '#c0392b')
+                    log_line("\n[!] Video join cancelled.", 'yellow')
+                elif ret == 0 and os.path.isfile(temp_output_path) and os.path.getsize(temp_output_path) > 0:
+                    os.replace(temp_output_path, abs_out)
+                    size_mb = os.path.getsize(abs_out) / (1024 * 1024)
+                    success = True
+                    set_status("Join complete!", '#1e8449')
+                    log_line(f"\n[✓] Successfully created: {abs_out} ({size_mb:.1f} MB)", 'green')
+                else:
+                    set_status(f"Join failed (ffmpeg exit code {ret}).", '#c0392b')
+                    log_line(f"\n[!] Join failed (ffmpeg exit code {ret}).", 'red')
+            except Exception as ex:
+                set_status("Join failed with error.", '#c0392b')
+                log_line(f"\n[!] Error joining videos: {ex}", 'red')
+            finally:
+                if not success and os.path.exists(temp_output_path):
+                    try:
+                        os.remove(temp_output_path)
+                    except Exception:
+                        pass
+                if concat_list_path and os.path.exists(concat_list_path):
+                    try:
+                        os.remove(concat_list_path)
+                    except Exception:
+                        pass
+
+                def _finish_ui():
+                    try:
+                        if win.winfo_exists():
+                            stop_btn.config(state=tk.DISABLED)
+                    except Exception:
+                        pass
+                    if hasattr(self, 'join_btn') and self.join_btn:
+                        try:
+                            self.join_btn.config(state=tk.NORMAL)
+                        except Exception:
+                            pass
+
+                try:
+                    self.root.after(0, _finish_ui)
+                except Exception:
+                    pass
+
+        threading.Thread(target=worker, daemon=True).start()
 
 
     def sort_title(self, order):
